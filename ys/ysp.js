@@ -2787,7 +2787,7 @@
                     "name": "CCTV-6 电影",
                     "group": "央视",
                     "channelID": "2013693901",
-                    "livePID": "600001802",
+                    "livePID": "600108442",
                     "definition": "fhd",
                     "tvgID": "CCTV6",
                     "logo": "https://raw.giteeusercontent.com/mytv-android/myTVlogo/raw/main/img/cctv6.png",
