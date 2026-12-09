@@ -275,11 +275,12 @@
     g.nanoService = createYSPService({
         channels: createChannelTable(),
         bk: createBKProtocol(),
+        cctv6Bk: createCCTV6BKProtocol(),
         device: createDeviceProtocol(),
         jce: createJCEProtocol(),
     });
 
-    function createYSPService({ channels, bk, device, jce }) {
+    function createYSPService({ channels, bk, cctv6Bk, device, jce }) {
         // 允许访问的上游 / CDN 域名，须与声明块 networkHosts 一致。
         // prettier-ignore
         const HOSTS = [
@@ -667,10 +668,19 @@
             if (pending.size >= 8) throw error("Resolver concurrency limit reached", 503);
             const task = (async () => {
                 let result;
-                if (window) {
-                    if (!channels.catchup.has(channel.id)) throw error("Catchup is unavailable for this channel", 422);
-                    result = await resolveBKCatchup(channel, window.start);
-                } else if (source === "jce") result = await resolveLiveinfoLive(channel);
+            if (window) {
+                if (!channels.catchup.has(channel.id)) throw error("Catchup is unavailable for this channel", 422);
+                result = await resolveBKCatchup(channel, window.start);
+            } else if (channel.id === "cctv6") {
+                const r = await cctv6Bk.resolve(channel, 0);
+                if (!r.ok) throw error(r.error, 502);
+            
+                result = Object.assign({}, r, {
+                    source: "BK live",
+                    expiresAt: host.now() / 1000 + 240,
+                    resolutionVerified: false,
+                });
+            } else if (source === "jce") result = await resolveLiveinfoLive(channel);
                 else if (source === "bk") result = await resolveBKLive(channel);
                 else if (source === "device") result = await device.resolve(channel, q.rate || "36p", deviceLiveId(channel));
                 else if (deviceLiveId(channel)) {
@@ -798,7 +808,7 @@
                             update.manifestURLs = next.candidates;
                             if (next.source === "BK live" || next.source === "JCE") update.validateFirstSegment = true;
                         }
-                        if (!raw.liveWindow && next.source === "BK live") {
+                        if (!raw.liveWindow && next.source === "BK live" && channel.id !== "cctv6") {
                             try {
                                 update.segmentBase = await mediaBaseFor(channel);
                             } catch (_) { }
@@ -811,7 +821,7 @@
                     options.manifestURLs = raw.candidates;
                     if (raw.source === "BK live" || raw.source === "JCE") options.validateFirstSegment = true;
                 }
-                if (!raw.liveWindow && raw.source === "BK live") {
+                if (!raw.liveWindow && raw.source === "BK live" && channel.id !== "cctv6") {
                     try {
                         options.segmentBase = await mediaBaseFor(channel);
                     } catch (_) {
@@ -839,7 +849,424 @@
             return result;
         }
     }
+    function createCCTV6BKProtocol() {
+        // ---- BK 协议常量 ----
+        var PLATFORM = 4330403;
+        var APP_VERSION = "V8.22.1035.3031";
+        var TEA_KEY = fromHex("59b2f7cf725ef43c34fdd7c123411ed3");
+        var GUARD_KEY = fromHex("110dbec10c23e7d2e56a1cad6914ef1b");
+        var KEY_XOR = [132, 46, 237, 8, 240, 102, 230, 234, 72, 180, 202, 169, 145, 237, 111, 243];
+        var GUARD_XOR = [179, 201, 83, 160, 105, 19, 173, 77];
+        var PLAYBACK_HEADERS = { "User-Agent": "qqlive", "Referer": "https://live.cctv.cn/" };
 
+        // ---- 字节工具 ----
+        function fromHex(hex) {
+            if (typeof hex !== "string" || hex.length % 2 || !/^[0-9a-f]*$/i.test(hex)) {
+                throw new Error("Invalid hexadecimal bytes");
+            }
+            var result = [];
+            for (var i = 0; i < hex.length; i += 2) result.push(parseInt(hex.slice(i, i + 2), 16));
+            return result;
+        }
+        function toHex(bytes) {
+            return bytes
+                .map(function (byte) {
+                    return (byte < 16 ? "0" : "") + byte.toString(16);
+                })
+                .join("");
+        }
+        function utf8(value) {
+            var encoded = encodeURIComponent(String(value));
+            var result = [];
+            for (var i = 0; i < encoded.length; i++) {
+                if (encoded[i] === "%") {
+                    result.push(parseInt(encoded.slice(i + 1, i + 3), 16));
+                    i += 2;
+                } else result.push(encoded.charCodeAt(i));
+            }
+            return result;
+        }
+        function u32(value) {
+            return value >>> 0;
+        }
+        function uint32(bytes, offset) {
+            return u32((bytes[offset] << 24) | (bytes[offset + 1] << 16) | (bytes[offset + 2] << 8) | bytes[offset + 3]);
+        }
+        function be32(value) {
+            value = u32(value);
+            return [value >>> 24, (value >>> 16) & 255, (value >>> 8) & 255, value & 255];
+        }
+        function lp(value) {
+            var bytes = typeof value === "string" ? utf8(value) : value;
+            if (bytes.length > 65535) throw new Error("Signature field too long");
+            return [bytes.length >>> 8, bytes.length & 255].concat(bytes);
+        }
+        // ---- cKey 签名：TEA 加密 + 校验和（guard → createCKey）----
+        function checksum(bytes) {
+            var value = 0;
+            for (var i = 0; i < bytes.length; i++) value = (131 * value + bytes[i]) & 0x7fffffff;
+            return value;
+        }
+        function teaBlock(block, key) {
+            if (block.length !== 8 || key.length !== 16) throw new Error("Invalid TEA block/key size");
+            var y = uint32(block, 0),
+                z = uint32(block, 4),
+                sum = 0;
+            var k = [uint32(key, 0), uint32(key, 4), uint32(key, 8), uint32(key, 12)];
+            for (var round = 0; round < 16; round++) {
+                sum = u32(sum + 0x9e3779b9);
+                y = u32(y + u32(u32(u32(z << 4) + k[0]) ^ u32(z + sum) ^ u32((z >>> 5) + k[1])));
+                z = u32(z + u32(u32(u32(y << 4) + k[2]) ^ u32(y + sum) ^ u32((y >>> 5) + k[3])));
+            }
+            return be32(y).concat(be32(z));
+        }
+        function xorBytes(a, b) {
+            return a.map(function (byte, i) {
+                return byte ^ b[i];
+            });
+        }
+        function teaPacket(data, key, randomBytes) {
+            var pad = (8 - ((data.length + 10) % 8)) % 8;
+            var plain = [(randomBytes(1)[0] & 248) | pad].concat(
+                randomBytes(pad),
+                randomBytes(2),
+                data,
+                [0, 0, 0, 0, 0, 0, 0],
+            );
+            var output = [],
+                previousPlain = [0, 0, 0, 0, 0, 0, 0, 0],
+                previousCipher = previousPlain.slice();
+            for (var offset = 0; offset < plain.length; offset += 8) {
+                var mixed = xorBytes(plain.slice(offset, offset + 8), previousCipher);
+                var cipher = xorBytes(teaBlock(mixed, key), previousPlain);
+                output = output.concat(cipher);
+                previousPlain = mixed;
+                previousCipher = cipher;
+            }
+            return output;
+        }
+        function base64(bytes) {
+            var alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            var output = "";
+            for (var i = 0; i < bytes.length; i += 3) {
+                var a = bytes[i],
+                    b = bytes[i + 1],
+                    c = bytes[i + 2];
+                output += alphabet[a >>> 2];
+                output += alphabet[((a & 3) << 4) | (b === undefined ? 0 : b >>> 4)];
+                output += b === undefined ? "=" : alphabet[((b & 15) << 2) | (c === undefined ? 0 : c >>> 6)];
+                output += c === undefined ? "=" : alphabet[c & 63];
+            }
+            return output;
+        }
+        function guard(timestamp, guid, randomBytes) {
+            function tail(value) {
+                return value.length >= 5 ? value.slice(-5) : "";
+            }
+            var body = be32(timestamp).concat(lp(tail(guid)), lp(tail("null")), lp(tail("null")), lp("-1"));
+            var plain = lp(body);
+            var encrypted = teaPacket(plain, GUARD_KEY, randomBytes).concat(be32(checksum(plain)));
+            return toHex(
+                encrypted.map(function (byte, i) {
+                    return byte ^ GUARD_XOR[i & 7];
+                }),
+            ).toUpperCase();
+        }
+        function createCKey(channelID, timestamp, randomBytes) {
+            var guid = toHex(randomBytes(16));
+            var signatureGuard = guard(timestamp, guid, randomBytes);
+            var uid = toHex(randomBytes(4)).toUpperCase();
+            var body = fromHex("0000004200000004000004d2").concat(
+                be32(PLATFORM),
+                be32(0),
+                be32(timestamp),
+                lp("dcgh"),
+                lp("_zj1A5Gh6QYcxWjIUGos2w=="),
+                lp(APP_VERSION),
+                lp(String(channelID)),
+                lp(guid),
+                be32(1),
+                be32(1),
+                lp(uid),
+                lp("nil"),
+                lp("57eab0c4-2c58-44c6-8ae9-dd2757525dc5"),
+                lp("nil"),
+                lp("v0.1.000"),
+                lp("com.cctv.yangshipin.app.iphone"),
+                lp(String(PLATFORM)),
+                lp("ex_json_bus"),
+                lp("ex_json_vs"),
+                lp(signatureGuard),
+            );
+            var packet = lp(body);
+            var packetChecksum = be32(checksum(packet));
+            for (var i = 0; i < 4; i++) packet[18 + i] = packetChecksum[i];
+            var encrypted = teaPacket(packet, TEA_KEY, randomBytes).concat(be32(checksum(packet)));
+            encrypted = encrypted.map(function (byte, index) {
+                return byte ^ KEY_XOR[index & 15];
+            });
+            var uuid = randomBytes(16);
+            uuid[6] = (uuid[6] & 15) | 64;
+            uuid[8] = (uuid[8] & 63) | 128;
+            return {
+                cKey: "--01" + base64(encrypted).replace(/\+/g, "_").replace(/\//g, "-").replace(/=+$/, ""),
+                guid: guid,
+                ts: timestamp,
+                flowId: toHex(uuid).toUpperCase() + "_" + PLATFORM,
+            };
+        }
+        function randomBytes(host, count) {
+            if (count === 0) return [];
+            var hex = host.randomHex(count);
+            if (typeof hex !== "string" || hex.length !== count * 2) throw new Error("宿主随机数长度不正确");
+            return fromHex(hex);
+        }
+        function formEncode(value) {
+            return encodeURIComponent(String(value))
+                .replace(/[!'()*]/g, function (char) {
+                    return "%" + char.charCodeAt(0).toString(16).toUpperCase();
+                })
+                .replace(/%20/g, "+");
+        }
+        function queryString(values) {
+            return Object.keys(values)
+                .map(function (key) {
+                    return formEncode(key) + "=" + formEncode(values[key]);
+                })
+                .join("&");
+        }
+        function upstreamRequest(channel, host, playbackTime) {
+            var key = createCKey(channel.channelID, Math.floor(host.now() / 1000), count => randomBytes(host, count));
+            var pt = Number.isFinite(Number(playbackTime)) ? Math.max(0, Math.floor(Number(playbackTime))) : 0;
+            var values = {
+                atime: "120",
+                livepid: channel.livePID,
+                cnlid: channel.channelID,
+                appVer: APP_VERSION,
+                app_version: "300090",
+                caplv: "1",
+                cmd: "2",
+                defn: channel.definition,
+                device: "iPhone",
+                encryptVer: "4.2",
+                getpreviewinfo: "0",
+                hevclv: "0",
+                lang: "zh-Hans_CN",
+                livequeue: "0",
+                logintype: "1",
+                nettype: "1",
+                newnettype: "1",
+                newplatform: String(PLATFORM),
+                platform: String(PLATFORM),
+                sdtfrom: "v3021",
+                spacode: "23",
+                spaudio: "1",
+                spdemuxer: "6",
+                spdrm: "2",
+                spdynamicrange: "1",
+                spflv: "1",
+                spflvaudio: "1",
+                sphdrfps: "60",
+                sphttps: "1",
+                spvcode: base64(utf8("H(30:1080,60:1080|30:1080,60:1080)")),
+                spvideo: "4",
+                stream: "1",
+                system: "1",
+                sysver: "ios18.2.1",
+                uhd_flag: "0",
+                cKey: key.cKey,
+                guid: key.guid,
+                fntick: String(key.ts),
+                flowid: key.flowId,
+                playbacktime: String(pt),
+            };
+            return {
+                url: "https://bkliveinfo.ysp.cctv.cn/?" + queryString(values),
+                method: "GET",
+                headers: { "User-Agent": "qqlive", "Accept": "application/json" },
+                timeoutSeconds: 15,
+            };
+        }
+        function sanitizedDiagnostic(value) {
+            return String(value || "源站网络请求失败")
+                .replace(/https?:\/\/[^\s"'<>]+/gi, function (url) {
+                    var authority = /^https?:\/\/[^\/?#]+/i.exec(url);
+                    return authority ? authority[0] + "/[redacted]" : "[redacted-url]";
+                })
+                .replace(/\b(cKey|flowid|APPSIGN|token|sig|signature)\s*[=:]\s*[^\s,;]+/gi, "$1=[redacted]")
+                .replace(/[\u0000-\u001f\u007f]+/g, " ")
+                .slice(0, 400);
+        }
+        // ---- 播放地址校验：只接受央视域名下的 HTTP(S) 地址 ----
+        // Parse only an HTTP(S) authority for validation. Never reconstruct a signed
+        // URL: its original escaping and query byte order must remain unchanged.
+        function playbackHost(url) {
+            if (typeof url !== "string" || /[\s\u0000-\u001f\u007f\\]/.test(url)) return null;
+            var match = /^(https?):\/\/([^\/?#]+)(?:[\/?#]|$)/i.exec(url);
+            if (!match || match[2].indexOf("@") !== -1 || match[2].indexOf("%") !== -1) return null;
+            var authority = match[2].toLowerCase();
+            var parts = /^([a-z0-9.-]+)(?::([0-9]{1,5}))?$/.exec(authority);
+            if (!parts || (parts[2] && (Number(parts[2]) < 1 || Number(parts[2]) > 65535))) return null;
+            var host = parts[1];
+            if (
+                host.length > 253 ||
+                host.split(".").some(function (label) {
+                    return !label || label.length > 63 || !/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(label);
+                })
+            )
+                return null;
+            var suffixes = ["cctv.cn", "cctv.com", "cctvpic.com", "citvc.com", "yangshipin.cn", "cntv.cn", "cntv.com"];
+            return suffixes.some(function (suffix) {
+                return host === suffix || host.slice(-(suffix.length + 1)) === "." + suffix;
+            })
+                ? host
+                : null;
+        }
+        function isAllowedPlaybackURL(url) {
+            return playbackHost(url) !== null;
+        }
+        function collectCandidates(payload) {
+            var all = [];
+            if (typeof payload.playurl === "string") all.push(payload.playurl);
+            var backup = payload.backurl_list || payload.backurlList || payload.backurl;
+            if (Array.isArray(backup))
+                backup.forEach(function (item) {
+                    if (typeof item === "string") all.push(item);
+                    else if (item && typeof item === "object") all.push(item.url || item.playurl || "");
+                });
+            else if (typeof backup === "string") all = all.concat(backup.split(/[;,]\s*(?=https?:\/\/)/i));
+            var unique = [];
+            all.forEach(function (candidate) {
+                if (isAllowedPlaybackURL(candidate) && unique.indexOf(candidate) < 0) unique.push(candidate);
+            });
+            return unique;
+        }
+        function collectPlaybackHeaders(payload) {
+            var out = Object.assign({}, PLAYBACK_HEADERS);
+            var supplied = payload && payload.http_header;
+            if (supplied && typeof supplied === "object" && !Array.isArray(supplied)) {
+                Object.keys(supplied).forEach(function (key) {
+                    var lower = key.toLowerCase();
+                    if (lower !== "uid" && lower !== "user-agent") return;
+                    var value = supplied[key];
+                    if (typeof value === "string" && value && /^[\x20-\x7e]+$/.test(value)) {
+                        out[lower === "uid" ? "UID" : "User-Agent"] = value;
+                    }
+                });
+            }
+            return out;
+        }
+        function publicChannel(channel) {
+            return {
+                id: channel.id,
+                name: channel.name,
+                group: channel.group,
+                tvgID: channel.tvgID,
+                logo: channel.logo,
+                definition: channel.definition,
+                quality: channel.quality,
+                note: channel.note,
+            };
+        }
+        // ---- BK 解析主流程：----
+        function resolveChannel(channel, host, playbackTime) {
+            var pt = Number.isFinite(Number(playbackTime)) ? Math.max(0, Math.floor(Number(playbackTime))) : 0;
+            var resolvedSource = pt > 0 ? "BK catchup" : "BK live";
+            host.log("BK resolve start: " + channel.id + " (" + channel.definition + (pt > 0 ? ", playbacktime=" + pt : "") + ")");
+            var result = Promise.resolve()
+                .then(function () {
+                    return host.http.request(upstreamRequest(channel, host, pt));
+                })
+                .then(function (response) {
+                    if (response.status < 200 || response.status > 299) throw new Error("源站 HTTP " + response.status);
+                    var payload;
+                    try {
+                        payload = JSON.parse(response.body);
+                    } catch (_) {
+                        throw new Error("源站未返回有效 JSON");
+                    }
+                    if (!payload || typeof payload !== "object" || Array.isArray(payload))
+                        throw new Error("源站响应结构不正确");
+                    if (
+                        (typeof payload.iretcode !== "number" && typeof payload.iretcode !== "string") ||
+                        Number(payload.iretcode) !== 0 ||
+                        payload.iretcode === ""
+                    ) {
+                        var numCode = Number(payload.iretcode);
+                        var code = String(payload.iretcode === undefined ? "missing" : payload.iretcode)
+                            .replace(/[^a-zA-Z0-9_-]/g, "")
+                            .slice(0, 24);
+                        var err = new Error("源站拒绝解析（iretcode=" + code + "）");
+                        if (numCode === 12 || numCode === 55 || String(payload.errinfo || "").indexOf("版权") >= 0) {
+                            err.copyrightBlocked = true;
+                        }
+                        throw err;
+                    }
+                    var candidates = collectCandidates(payload);
+                    if (!candidates.length) throw new Error("源站没有返回可接受的 HTTP(S) 播放 URL");
+                    const at = new Date(host.now()).toISOString();
+                    host.log(
+                        "BK resolve success: " +
+                        channel.id +
+                        "; candidates=" +
+                        candidates.length +
+                        "; host=" +
+                        playbackHost(candidates[0]),
+                    );
+                    return {
+                        ok: true,
+                        channel: publicChannel(channel),
+                        url: candidates[0],
+                        candidates: candidates,
+                        headers: collectPlaybackHeaders(payload),
+                        source: resolvedSource,
+                        quality: channel.quality,
+                        resolvedAt: at,
+                    };
+                })
+                .catch(function (error) {
+                    const at = new Date(host.now()).toISOString();
+                    var diagnostic = sanitizedDiagnostic(error.message);
+                    host.log("BK resolve failed: " + channel.id + "; " + diagnostic);
+                    return {
+                        ok: false,
+                        channel: publicChannel(channel),
+                        url: null,
+                        candidates: [],
+                        headers: {},
+                        source: resolvedSource,
+                        copyrightBlocked: Boolean(error && error.copyrightBlocked),
+                        quality: channel.quality,
+                        resolvedAt: at,
+                        error: diagnostic,
+                    };
+                });
+            return result;
+        }
+
+        // ---- 导出给服务入口 ----
+        return {
+            resolve: resolveChannel,
+            testing: {
+                teaBlockHex: function (block, key) {
+                    return toHex(teaBlock(fromHex(block), fromHex(key)));
+                },
+                checksumHex: function (hex) {
+                    return checksum(fromHex(hex));
+                },
+                createCKeyVector: function (channelID, timestamp, initialByte) {
+                    var next = initialByte;
+                    return createCKey(channelID, timestamp, function (count) {
+                        var bytes = [];
+                        for (var i = 0; i < count; i++) bytes.push(next++ & 255);
+                        return bytes;
+                    });
+                },
+                isAllowedPlaybackURL: isAllowedPlaybackURL,
+                collectCandidates: collectCandidates,
+            },
+        };
+    }
     /*
      * ② BK 协议 createBKProtocol() —— 脚本内部模块
      * 签名算法改编自 ysp-live-v9.5.py。
