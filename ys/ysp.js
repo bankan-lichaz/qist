@@ -205,10 +205,16 @@
         // 允许访问的上游 / CDN 域名，须与声明块 networkHosts 一致。
         // prettier-ignore
         const HOSTS = [
-            ".cctv.cn", ".cctv.com", ".cctvpic.com", ".citvc.com", ".yangshipin.cn", ".cntv.cn", ".cntv.com",
-            ".myqcloud.com", ".qqlive.com", ".gtimg.cn", ".smtcdns.net", ".smtcdns.com", ".tcdnlive.com",
-            ".alicdn.com", ".alikunlun.com", ".wscdns.com", ".chinanetcenter.com", ".bdydns.com", ".ksyungslb.com",
-            ".ks-cdn.com",
+            ".cctv.cn", ".cctv.com", ".cctv.com.cn", ".cctvpic.com", ".citvc.com", ".yangshipin.cn",
+            ".cntv.cn", ".cntv.com", ".cgtn.com", ".qqlive.com", ".myqcloud.com", ".gtimg.cn",
+            ".smtcdns.net", ".smtcdns.com", ".tcdnlive.com", ".txlivecdn.com", ".tcdnos.com", ".tcdnos.net",
+            ".dnsv1.com", ".apdcdn.com", ".ovscdns.net", ".ovscdns.com", ".dayugslb.com", ".cdntips.com",
+            ".cdntips.net", ".qcloudcdn.com", ".alicdn.com", ".alikunlun.com", ".alikunlun.net", ".wscdns.com",
+            ".wsdvs.com", ".wsglb0.com", ".lxdns.com", ".chinanetcenter.com", ".bdydns.com", ".bcelive.com",
+            ".ksyungslb.com", ".ks-cdn.com", ".ksyuncdn.com", ".myhwcdn.com", ".hwcdn.net", ".hc-cdn.com",
+            ".hc-cdn.cn", ".volccdn.com", ".bytefcdn.com", ".volcvideo.com", ".jdgslb.com", ".ctyuncdn.cn",
+            ".ctdns.cn", ".cdnhwc1.com", ".cdnhwc2.com", ".cdnhwc3.com", ".kunluncan.com", ".kunlunaq.com",
+            ".kunlunar.com", ".ourdvs.com", ".chinacache.net", ".wangsu.com", ".tlivecloud.com", ".myalicdn.com",
         ];
         // 运行期状态：
         //   cache        resolveSource() 的解析结果，键 = 频道|来源|码率|时间窗
